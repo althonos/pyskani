@@ -133,6 +133,37 @@ record = Bio.SeqIO.read("vendor/skani/test_files/e.coli-K12.fasta", "fasta")
 hits = database.query("E. coli K12", bytes(record.seq))
 ```
 
+### ♻️ Reusing sketches
+
+Sketching a genome can be done once with
+[`Sketch.from_sequences`](https://pyskani.readthedocs.io/en/latest/api/sketch.html#pyskani.Sketch.from_sequences),
+and the resulting sketch used both as a reference and as a query, in as many
+databases as needed:
+```python
+record = Bio.SeqIO.read("vendor/skani/test_files/e.coli-K12.fasta", "fasta")
+sketch = pyskani.Sketch.from_sequences("E. coli K12", bytes(record.seq))
+hits = database.query_sketch(sketch)
+database.add_sketch(sketch)
+```
+
+The sketch and the database must have been created with the same
+`compression`, `marker_compression` and `k` parameters, otherwise a
+`ValueError` is raised.
+
+Sketches can also be serialized, for instance to cache them between runs:
+```python
+with open("k12.bin", "wb") as f:
+    f.write(sketch.to_bytes())
+with open("k12.bin", "rb") as f:
+    sketch = pyskani.Sketch.from_bytes(f.read())
+```
+
+⚠️ This binary format is only meant for a local, trusted cache: never load
+data from an untrusted source. It is specific to the version of `pyskani` that
+wrote it, so sketches should be recomputed after an update. Use
+[`Database.save`](https://pyskani.readthedocs.io/en/latest/api/database.html#pyskani.Database.save)
+for long-term storage or for exchanging data with `skani`.
+
 ## 🔎 See Also
 
 Computing ANI for closed genomes? You may also be interested in
