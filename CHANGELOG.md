@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 ## [Unreleased]
 [Unreleased]: https://github.com/althonos/pyskani/compare/v0.3.0...HEAD
 
+### Added
+- `Sketch.from_sequences` constructor to sketch a genome independently of a `Database`.
+- `Sketch.to_bytes` and `Sketch.from_bytes` methods to cache sketches in a version-specific binary format.
+- `Database.add_sketch` and `Database.query_sketch` methods to reuse an existing `Sketch` as a reference or as a query.
+
 
 ## [v0.3.0] - 2026-10-28
 [v0.3.0]: https://github.com/althonos/pyskani/compare/v0.2.0...v0.3.0

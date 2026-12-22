@@ -36,6 +36,19 @@ class Hit:
     def reference_fraction(self) -> float: ...
 
 class Sketch:
+    @classmethod
+    def from_sequences(
+        cls,
+        name: str,
+        *contigs: _Sequence,
+        compression: int = ...,
+        marker_compression: int = ...,
+        k: int = ...,
+        seed: bool = True,
+    ) -> Sketch: ...
+    @classmethod
+    def from_bytes(cls, data: bytes) -> Sketch: ...
+    def to_bytes(self) -> bytes: ...
     @property
     def name(self) -> str: ...
     @property
@@ -74,11 +87,22 @@ class Database:
     @property
     def format_version(self) -> Literal[0, 1]: ...
     def sketch(self, name: str, *contigs: _Sequence, seed: bool = True) -> None: ...
+    def add_sketch(self, sketch: Sketch) -> None: ...
     def query(
         self,
         name: str,
         *contigs: _Sequence,
         seed: bool = True,
+        learned_ani: Optional[bool] = None,
+        median: bool = False,
+        robust: bool = False,
+        cutoff: Optional[float] = None,
+        faster_small: bool = False,
+    ) -> List[Hit]: ...
+    def query_sketch(
+        self,
+        sketch: Sketch,
+        *,
         learned_ani: Optional[bool] = None,
         median: bool = False,
         robust: bool = False,

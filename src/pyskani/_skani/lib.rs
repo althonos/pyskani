@@ -22,7 +22,6 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::RwLock;
-use std::unimplemented;
 
 use pyo3::exceptions::PyFileExistsError;
 use pyo3::exceptions::PyFileNotFoundError;
@@ -93,10 +92,11 @@ impl DatabaseStorage {
             }
             DatabaseStorage::Folder(folder) => {
                 let sketch_path = folder.join(format!("{}.sketch", &sketch.as_ref().file_name));
-                let writer = utils::buffered_create(&sketch_path)?;
+                let mut writer = utils::buffered_create(&sketch_path)?;
                 let legacy_sketch: self::sketch::LegacySketch = sketch.into();
-                match bincode::serialize_into(writer, &(params, legacy_sketch)) {
-                    Ok(()) => Ok(()),
+                match bincode::serialize_into(&mut writer, &(params, legacy_sketch)) {
+                    // flush explicitly, errors are ignored on drop
+                    Ok(()) => Ok(writer.flush()?),
                     Err(err) => return Err(PyValueError::new_err(err.to_string())),
                 }
             }
@@ -134,11 +134,14 @@ impl DatabaseStorage {
                     utils::buffered_append(&folder.join(format_version.sketches_filename()))?;
                 let index_entry = IndexEntry {
                     file_name: name.clone(),
-                    offset: writer.stream_position()?,
+                    // a file opened in append mode reports position 0 until
+                    // the first write, so seek to the end to get the offset
+                    offset: writer.seek(std::io::SeekFrom::End(0))?,
                     length: buffer.len() as u64,
                 };
                 // write the serialized sketches and the record the index entry
                 writer.write_all(&buffer)?;
+                writer.flush()?;
                 index.insert(name, index_entry);
                 Ok(())
             }
@@ -220,55 +223,120 @@ pub struct Database {
 }
 
 impl Database {
-    fn _sketch<'c, C>(&self, name: String, contigs: C, seed: bool) -> PyResult<Sketch>
-    where
-        C: IntoIterator<Item = &'c [u8]>,
-    {
-        // Adapted for a single genome from `fastx_to_sketches`
-        // let mut is_valid = false;
-        let mut contig_count = 0;
-        let mut sketch = skani::types::Sketch::new(
-            self.params.marker_c,
-            self.params.c,
-            self.params.k,
-            name.clone(), // file name
-            self.params.use_aa,
-        );
+    /// Record a sketch and its markers into the database.
+    fn _add(&mut self, sketch: Sketch) -> PyResult<()> {
+        let marker = skani::types::Sketch::get_markers_only(sketch.as_ref()).into();
+        let mut markers = self
+            .markers
+            .write()
+            .map_err(|_| self::utils::poisoned_lock_error())?;
+        // Store the sketch first, so that no marker is left without a
+        // corresponding sketch if storage fails.
+        self.sketches
+            .write()
+            .map_err(|_| self::utils::poisoned_lock_error())?
+            .store(sketch, &self.params)?;
+        markers.push(marker);
+        Ok(())
+    }
 
-        for (i, contig) in contigs.into_iter().enumerate() {
-            if contig.len() >= skani::params::MIN_LENGTH_CONTIG {
-                sketch.contigs.push(format!("{}_{}", &name, i));
-                sketch
-                    .contig_lengths
-                    .push(contig.len() as skani::types::GnPosition);
-                sketch.total_sequence_length += contig.len();
-                if self.params.use_aa {
-                    unimplemented!()
-                } else {
-                    skani::seeding::fmh_seeds(
-                        &contig,
-                        &self.params,
-                        contig_count,
-                        &mut sketch,
-                        seed,
-                    );
-                }
-                contig_count += 1;
-                // is_valid = true;
+    /// Query the database with an already sketched genome.
+    fn _query(
+        &self,
+        query: &Sketch,
+        learned_ani: Option<bool>,
+        median: bool,
+        robust: bool,
+        cutoff: Option<f64>,
+        faster_small: bool,
+    ) -> PyResult<Vec<Hit>> {
+        // Build command parameters
+        let command_params = CommandParams {
+            screen: false,
+            screen_val: cutoff.unwrap_or(0.0),
+            mode: skani::params::Mode::Search,
+            out_file_name: Default::default(),
+            ref_files: Default::default(),
+            query_files: Default::default(),
+            refs_are_sketch: true,
+            queries_are_sketch: true,
+            robust,
+            median,
+            sparse: false,
+            full_matrix: false,
+            max_results: 1_000_000_000,
+            individual_contig_q: false,
+            individual_contig_r: false,
+            min_aligned_frac: skani::params::D_FRAC_COVER_CUTOFF.parse::<f64>().unwrap() / 100.0,
+            keep_refs: true,
+            est_ci: Default::default(),
+            learned_ani: learned_ani.unwrap_or(false),
+            detailed_out: false,
+            diagonal: false,
+            distance: false,
+            rescue_small: !faster_small,
+            separate_sketches: false,
+            both_min_aligned_frac: -0.01,
+            short_header: false,
+        };
+        // Get cutoff for screening
+        let screen_val = if command_params.screen_val != 0.0 {
+            command_params.screen_val
+        } else if self.params.use_aa {
+            skani::params::SEARCH_AAI_CUTOFF_DEFAULT
+        } else {
+            skani::params::SEARCH_ANI_CUTOFF_DEFAULT
+        };
+        // Load regression model if requested / necessary
+        let learned = learned_ani.unwrap_or_else(|| {
+            skani::regression::use_learned_ani(self.params.c, false, false, median)
+        });
+        let model_opt = skani::regression::get_model(self.params.c, learned);
+        // Search marker sketches first
+        let mut shortlist = HashSet::new();
+        for marker in self
+            .markers
+            .read()
+            .map_err(|_| self::utils::poisoned_lock_error())?
+            .iter()
+        {
+            if skani::screen::check_markers_quickly(
+                query.as_ref(),
+                marker.as_ref(),
+                screen_val,
+                command_params.rescue_small,
+            ) {
+                let name = Path::new(&marker.as_ref().file_name)
+                    .file_name()
+                    .unwrap()
+                    .to_os_string()
+                    .into_string()
+                    .unwrap();
+                shortlist.insert(name);
             }
         }
-
-        // NOTE(@althonos): This was removed in skani v0.3.0.
-        // if is_valid && sketch.total_sequence_length > skani::params::REPET_KMER_THRESHOLD {
-        //     sketch.repetitive_kmers =
-        //         skani::seeding::get_repetitive_kmers(&sketch.kmer_seeds_k, sketch.c);
-        // }
-
-        // NOTE(@althonos): In skani v0.4.0 the seeds must be finalized once the
-        //                  genome (or individual contigs) have been sketched
-        sketch.finalize_seed_index();
-
-        Ok(Sketch::from(sketch))
+        // Search full sketches
+        let mut hits = Vec::new();
+        for name in shortlist.iter() {
+            let guard = self
+                .sketches
+                .read()
+                .map_err(|_| self::utils::poisoned_lock_error())?;
+            let reference = &*guard.load(&name)?;
+            query.check_mappable()?;
+            reference.check_mappable()?;
+            let map_params = skani::chain::map_params_from_sketch(
+                reference.as_ref(),
+                self.params.use_aa,
+                &command_params,
+                &model_opt,
+            );
+            let ani_res = skani::chain::chain_seeds(reference.as_ref(), query.as_ref(), map_params);
+            if ani_res.ani > 0.1 {
+                hits.push(Hit::from(ani_res));
+            }
+        }
+        Ok(hits)
     }
 
     fn _save_markers<P>(&self, folder: P, format_version: &FormatVersion) -> PyResult<()>
@@ -726,23 +794,31 @@ impl Database {
 
         // Release the GIL while sketching
         let py = contigs.py();
-        let (sketch, marker) = py.allow_threads(|| {
-            self._sketch(name, views, seed).map(|sketch| {
-                let marker = skani::types::Sketch::get_markers_only(sketch.as_ref()).into();
-                (sketch, marker)
-            })
-        })?;
+        py.allow_threads(|| {
+            let sketch = Sketch::create(&self.params, name, views, seed);
+            self._add(sketch)
+        })
+    }
 
-        // Record sketches
-        self.markers
-            .write()
-            .map_err(|_| self::utils::poisoned_lock_error())?
-            .push(marker);
-        self.sketches
-            .write()
-            .map_err(|_| self::utils::poisoned_lock_error())?
-            .store(sketch, &self.params)?;
-        Ok(())
+    /// Add an already sketched reference genome to the database.
+    ///
+    /// Arguments:
+    ///     sketch (`~pyskani.Sketch`): The sketch of the reference genome.
+    ///         It is copied into the database, and can be reused afterwards.
+    ///
+    /// Raises:
+    ///     `ValueError`: When the sketch parameters differ from those of the
+    ///         database, when the sketch has no seeds, or when the sketch
+    ///         name is not a valid file name (e.g. it is empty or contains
+    ///         a path separator).
+    ///     `OSError`: When the sketch could not be written to the database
+    ///         folder.
+    ///
+    pub fn add_sketch<'py>(&mut self, py: Python<'py>, sketch: PyRef<'py, Sketch>) -> PyResult<()> {
+        let sketch: &Sketch = &sketch;
+        sketch.check_name()?;
+        sketch.check_compatible(&self.params)?;
+        py.allow_threads(|| self._add(sketch.clone()))
     }
 
     /// Query the database with a genome.
@@ -804,95 +880,45 @@ impl Database {
         let py = contigs.py();
         py.allow_threads(move || {
             // Sketch query
-            let query = self._sketch(name, views, seed)?;
-            // Build command parameters
-            let command_params = CommandParams {
-                screen: false,
-                screen_val: cutoff.unwrap_or(0.0),
-                mode: skani::params::Mode::Search,
-                out_file_name: Default::default(),
-                ref_files: Default::default(),
-                query_files: Default::default(),
-                refs_are_sketch: true,
-                queries_are_sketch: true,
-                robust,
-                median,
-                sparse: false,
-                full_matrix: false,
-                max_results: 1_000_000_000,
-                individual_contig_q: false,
-                individual_contig_r: false,
-                min_aligned_frac: skani::params::D_FRAC_COVER_CUTOFF.parse::<f64>().unwrap()
-                    / 100.0,
-                keep_refs: true,
-                est_ci: Default::default(),
-                learned_ani: learned_ani.unwrap_or(false),
-                detailed_out: false,
-                diagonal: false,
-                distance: false,
-                rescue_small: !faster_small,
-                separate_sketches: false,
-                both_min_aligned_frac: -0.01,
-                short_header: false,
-            };
-            // Get cutoff for screening
-            let screen_val = if command_params.screen_val != 0.0 {
-                command_params.screen_val
-            } else if self.params.use_aa {
-                skani::params::SEARCH_AAI_CUTOFF_DEFAULT
-            } else {
-                skani::params::SEARCH_ANI_CUTOFF_DEFAULT
-            };
-            // Load regression model if requested / necessary
-            let learned = learned_ani.unwrap_or_else(|| {
-                skani::regression::use_learned_ani(self.params.c, false, false, median)
-            });
-            let model_opt = skani::regression::get_model(self.params.c, learned);
-            // Search marker sketches first
-            let mut shortlist = HashSet::new();
-            for marker in self
-                .markers
-                .read()
-                .map_err(|_| self::utils::poisoned_lock_error())?
-                .iter()
-            {
-                if skani::screen::check_markers_quickly(
-                    query.as_ref(),
-                    marker.as_ref(),
-                    screen_val,
-                    command_params.rescue_small,
-                ) {
-                    let name = Path::new(&marker.as_ref().file_name)
-                        .file_name()
-                        .unwrap()
-                        .to_os_string()
-                        .into_string()
-                        .unwrap();
-                    shortlist.insert(name);
-                }
-            }
-            // Search full sketches
-            let mut hits = Vec::new();
-            for name in shortlist.iter() {
-                let guard = self
-                    .sketches
-                    .read()
-                    .map_err(|_| self::utils::poisoned_lock_error())?;
-                let reference = &*guard.load(&name)?;
-                let map_params = skani::chain::map_params_from_sketch(
-                    reference.as_ref(),
-                    self.params.use_aa,
-                    &command_params,
-                    &model_opt,
-                );
-                let ani_res =
-                    skani::chain::chain_seeds(reference.as_ref(), query.as_ref(), map_params);
-                if ani_res.ani > 0.1 {
-                    hits.push(Hit::from(ani_res));
-                }
-            }
-            Ok(hits)
+            let query = Sketch::create(&self.params, name, views, seed);
+            self._query(&query, learned_ani, median, robust, cutoff, faster_small)
         })
+    }
+
+    /// Query the database with an already sketched genome.
+    ///
+    /// Arguments:
+    ///     sketch (`~pyskani.Sketch`): The sketch of the query genome.
+    ///
+    /// Keyword Arguments:
+    ///     learned_ani (`bool` or `None`): See `Database.query`.
+    ///     median (`bool`): See `Database.query`.
+    ///     robust (`bool`): See `Database.query`.
+    ///     cutoff (`float` or `None`): See `Database.query`.
+    ///     faster_small (`bool`): See `Database.query`.
+    ///
+    /// Returns:
+    ///     `list` of `~pyskani.Hit`: The hits found for the query.
+    ///
+    /// Raises:
+    ///     `ValueError`: When the sketch parameters differ from those of the
+    ///         database, or when the query or a matching reference has no
+    ///         seeds.
+    ///
+    #[pyo3(signature = (sketch, *, learned_ani=None, median=false, robust=false, cutoff=None, faster_small=false))]
+    pub fn query_sketch<'py>(
+        &self,
+        py: Python<'py>,
+        sketch: PyRef<'py, Sketch>,
+        learned_ani: Option<bool>,
+        median: bool,
+        robust: bool,
+        cutoff: Option<f64>,
+        faster_small: bool,
+    ) -> PyResult<Vec<Hit>> {
+        let sketch: &Sketch = &sketch;
+        sketch.check_compatible(&self.params)?;
+        py.allow_threads(|| self._query(sketch, learned_ani, median, robust, cutoff, faster_small))
     }
 
     /// Save the database to the given path.
